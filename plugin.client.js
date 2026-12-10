@@ -156,6 +156,7 @@ const store = {
     while (this.bySession.size > MAX_CACHED) {
       const oldestKey = this.bySession.keys().next().value;
       this.bySession.delete(oldestKey);
+      nativeHideStyle.setHiddenTurns(oldestKey, []);
     }
   },
 
@@ -194,6 +195,7 @@ const store = {
       if (guesses.size === 0) this.pendingPrompts.delete(sessionId);
     }
     this._prune();
+    nativeHideStyle.setHiddenTurns(sessionId, state?.hidden?.turns);
     this.notify();
   },
 
@@ -268,6 +270,7 @@ const store = {
       this.liveTranslations.delete(sessionId + '|' + turn);
       this.edits.delete(sessionId + '|' + turn);
     });
+    nativeHideStyle.setHiddenTurns(sessionId, entry.state.hidden.turns);
     this.touch(entry);
     this.notify();
   },
@@ -1148,10 +1151,8 @@ async function hideMutate(operation) {
  * enough; if that contract ever changes the rules simply stop matching and the
  * original rows render again — no error, no breakage.
  *
- * Several components want to hide the same turn (the answer card for a
- * variant, the toolbar for a deleted answer, the tail row for a deleted turn),
- * so every caller registers under its own owner name and the sheet is rebuilt
- * from all marks: a whole-turn mark wins over an answer-only mark.
+ * The session owns whole-turn visibility, including rows outside the mounted
+ * viewport. Mounted cards own the rules for their replacement content.
  */
 /**
  * Every flow row an answer can own. A deleted answer hides all of them, because
@@ -1178,6 +1179,23 @@ const nativeHideStyle = {
   node: null,
   key: '',
   marks: new Map(),
+  turnRules: new Map(),
+  disposed: false,
+
+  setHiddenTurns(sessionId, turns) {
+    const rules = (turns ?? []).filter(turn => Number.isSafeInteger(turn) && turn > 0)
+      .map(turn => '[data-chat-turn="' + turn + '"]{display:none}');
+    const css = rules.length ? this.scope(sessionId) + rules.join('\n') + '}' : '';
+    if ((this.turnRules.get(sessionId) ?? '') === css) return;
+    if (css) this.turnRules.set(sessionId, css);
+    else this.turnRules.delete(sessionId);
+    this.key = null;
+    this.render();
+  },
+
+  scope(sessionId) {
+    return '@scope ([data-conversation-session=' + JSON.stringify(sessionId) + ']) to (:scope [data-conversation-session]) {';
+  },
 
   ensure() {
     if (this.node) return this.node;
@@ -1190,6 +1208,7 @@ const nativeHideStyle = {
   },
 
   render() {
+    if (this.disposed) return;
     const node = this.ensure();
     if (!node) return;
     // One turn can carry more than one mark — a replayed prompt and the answer
@@ -1208,20 +1227,11 @@ const nativeHideStyle = {
     ]));
     if (key === this.key) return;
     this.key = key;
-    const css = [];
+    const css = [...this.turnRules.values()];
     for (const [sessionId, turns] of groups) {
       // The lower bound excludes any embedded conversation within this pane.
-      css.push('@scope ([data-conversation-session=' + JSON.stringify(sessionId) + ']) to (:scope [data-conversation-session]) {');
+      css.push(this.scope(sessionId));
       for (const [turn, modes] of turns) {
-      if (modes.has('turn')) {
-        // Gone means gone: the whole turn leaves the flow, its own tail row
-        // included — deleting is a view-level removal with nothing left behind.
-        // The rail is handled by the navigation patch, not here: a mark carries
-        // only its position (`data-index`) in the ladder, so hiding by position
-        // would hit the wrong turn as soon as one is removed.
-        css.push('[data-chat-turn="' + turn + '"]{display:none}');
-        continue;
-      }
       if (modes.has('prompt')) {
         // A prompt the plugin replayed to get a real answer out of the agent: it
         // is in the log (the log cannot rewrite itself) but must not read as a
@@ -2965,7 +2975,7 @@ function AnswerCard(props) {
     sessionId,
     turn,
     hidden.turn
-      ? 'turn'
+      ? null
       : run !== null && run.active !== turn
         // An alternative answer that is not the one on screen leaves the flow
         // entirely: it is the same question answered again, so its rows (body,
@@ -5600,6 +5610,16 @@ return {
     navigation = { list: sessions.list, openVersion: function (id, options) { return openWorkspaceVersion(uiWorkspace, id, options); } };
 
     ctx.effect(function () { return styles.insert(CSS); });
+    ctx.effect(function () {
+      nativeHideStyle.disposed = false;
+      nativeHideStyle.render();
+      return function () {
+        nativeHideStyle.disposed = true;
+        nativeHideStyle.node?.remove();
+        nativeHideStyle.node = null;
+        nativeHideStyle.key = null;
+      };
+    });
 
     // The right-hand turn rail is a merge of two folds of the log, and neither
     // knows about a row the reader deleted or a question that was asked twice.
