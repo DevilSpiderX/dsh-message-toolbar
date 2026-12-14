@@ -10,6 +10,7 @@ node_modules/
 /scripts/preview-assets.mjs
 /scripts/preview-menu.mjs
 /scripts/showcase.mjs
+.idea
 
 # a changelog is generated from the commits, not kept in the tree
 CHANGELOG.md
