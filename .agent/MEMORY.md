@@ -1,5 +1,8 @@
 # Active Tasks
 
+- [x] 适配 DSH 0.3.0-rc.1（最小方案，2026-12-14）：`engines.dsh` 与 `peerDependencies["@deepseek-ai/dsh"]` 由 `>=0.2.2-rc.5 <0.3.0-0` 改为 `>=0.2.2-rc.5 <0.4.0-0`（0.3.0-rc.1 不满足旧范围；DSH 用 `semver.satisfies(..., { includePrerelease: true })` 判定）。
+  - 宿主 12 组 API（sessions/sessionPersistence/sessionQuery/agents/llm/webServer/agent.*）与客户端 8 个面（dsh.client.inject 模块、slots 与 4 个 slot 名、sessions/uiConversation/locale/uiWorkspace、MarkdownText、React 19、模块表）源码级核对全部兼容，未改业务代码。
+  - 版本号保持 1.12.5（用户决定）；记录在 `docs/dsh-0.3.0-rc.1-migration.md`（本地忽略）。本工作区无 `test/`、未安装 0.3，真机冒烟留待升级后；需冒烟的两处是用户行 DOM 选择器（`_userStack`/`_bubble` 已迁组件）与 rail 快照形状。
 - [x] 回答分支与上下文隔离：同一道提问仅选中一个回答；切换时只显示所选分支的后续消息，继续追问只向模型发送该路径，切回可恢复原分支。
 - [x] 排查严重逻辑错误：跨宿主重答写回与同步入队失败回滚均在持久化锁内校验原快照；旧写入返回 409，保留已确认的并发编辑。
 - [x] 优化删除消息的动画与交互：宿主确认后可见行在 160 ms 内淡出、收拢，减少动效时直接更新；合并双击，校验确认框打开时的回答 ID，刷新超时时提示删除已保存。
@@ -16,6 +19,7 @@
 
 # 历史决策与踩坑索引（L1 指针，格式：`[日期] 主题 -> commit <短哈希> | 文件:行`）
 
+- [2026-12-14] 适配 DSH 0.3.0-rc.1：只放宽 dsh 版本范围（`<0.3.0-0` 不含预发布 `0.3.0-rc.1`，改 `<0.4.0-0`），宿主/客户端 API 源码级核对无断点 -> commit 5cad54e | package.json:42
 - [2026-12-10] 从原始持久日志核对其他宿主的重答并在写前复查入队。240 项通过、1 项文件符号链接权限跳过；隔离 DSH 双宿主和 Edge 分支、删除验证通过 -> commit 08c961d | lib/index.js:251, lib/session-record.js:45
 - [2026-12-10] 编辑器按回答保存草稿，按回答身份和原文版本核对写入 -> commit 8a33c92 | plugin.client.js:2957, lib/index.js:985
 - [2026-12-10] 进程级重答归属、取消和中断恢复，双进程退场及真实 DSH 引擎验证 -> commit 6f1b64a | lib/index.js:247, lib/retry-owner.js:16
@@ -39,3 +43,4 @@
 - **鉴权与撤销**：`lib/index.js` 通过 `webServer.register` 注册 `/message-toolbar` 且 `auth: 'required'`，保留 peer 校验；`lib/workspace-revert.js` 的磁盘撤销独立于回答选择，需显式用户操作与路径内容校验，切换回答 ≠ 自动回滚文件。
 - **验证边界**：`package.json` 只有 `build`/`sync`/`prepack`，旧文档里的 `npm test` 不适用；实际回归是 `test/*.test.mjs`（Node 测试运行器 + 隔离 home）。`test/`、`docs/` 本地忽略；`scripts/sync-profile.mjs` 会写真实 profile，常规验证不跑它。
 - **合并上游**：`git merge upstream/main` 到 `dsx/main` 时唯一冲突是 `.agent/MEMORY.md`（两边都在 Active Tasks 顶部追加记录），按时间倒序合并双方条目即可；`plugin.client.js`/`lib/client.js` 自动合并能保留双类 `.mtt-bubble.mtt-bubble-md` 修复，但合并后仍须 `npm run build` 重新生成 `lib/client.js` 并复核生成产物含该规则。
+- **dsh 版本范围与预发布**：DSH 用 `semver.satisfies(v, range, { includePrerelease: true })` 判定插件兼容性（`packages/boot/app-boot/src/plugin-compatibility.ts`）；`<0.3.0-0` 不覆盖 `0.3.0-rc.1`（预发布比较 `rc.1 > 0`），要写到 `<0.4.0-0`。跨版本核对用 `git show dsh-v0.2.2-rc.5:<path>` 逐文件对比，不必等安装或旧 checkout。
