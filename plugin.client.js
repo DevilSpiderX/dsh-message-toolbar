@@ -99,6 +99,10 @@ function usePrefs() {
 
 const MAX_CACHED = 200;
 
+function selectedAnswerId(state, turn) {
+  return state?.contextChoices?.[turn]?.active ?? 'turn-' + turn;
+}
+
 const store = {
   bySession: new Map(),
   inflight: new Map(),
@@ -111,7 +115,7 @@ const store = {
    * its own cell instead of sharing the answer's.
    */
   liveTranslations: new Map(),
-  /** Answers being edited in place: `${sessionId}|${turn}` → the editor's cell. */
+  /** Drafts for each answer on a turn, including inactive legacy alternatives. */
   edits: new Map(),
   /**
    * Turns a question is about to be replayed into: `sessionId` → Set of turn
@@ -156,6 +160,7 @@ const store = {
     while (this.bySession.size > MAX_CACHED) {
       const oldestKey = this.bySession.keys().next().value;
       this.bySession.delete(oldestKey);
+      nativeHideStyle.setHiddenRows(oldestKey);
     }
   },
 
@@ -194,6 +199,7 @@ const store = {
       if (guesses.size === 0) this.pendingPrompts.delete(sessionId);
     }
     this._prune();
+    nativeHideStyle.setHiddenRows(sessionId, state?.hidden);
     this.notify();
   },
 
@@ -268,6 +274,7 @@ const store = {
       this.liveTranslations.delete(sessionId + '|' + turn);
       this.edits.delete(sessionId + '|' + turn);
     });
+    nativeHideStyle.setHiddenRows(sessionId, entry.state.hidden);
     this.touch(entry);
     this.notify();
   },
@@ -327,16 +334,19 @@ const store = {
    * pencil lives in the action row, so the two halves of one interaction are
    * different slot components and share this cell instead of React state.
    */
-  getEdit(sessionId, turn) {
+  getEdit(sessionId, turn, answerId = selectedAnswerId(this.get(sessionId)?.state, turn)) {
     if (!sessionId || typeof turn !== 'number') return null;
-    return this.edits.get(sessionId + '|' + turn) || null;
+    return this.edits.get(sessionId + '|' + turn)?.get(answerId) ?? null;
   },
 
-  setEdit(sessionId, turn, value) {
+  setEdit(sessionId, turn, value, answerId = selectedAnswerId(this.get(sessionId)?.state, turn)) {
     if (!sessionId || typeof turn !== 'number') return;
     const key = sessionId + '|' + turn;
-    if (value === null || value === undefined) this.edits.delete(key);
-    else this.edits.set(key, value);
+    const drafts = this.edits.get(key) ?? new Map();
+    if (value == null) drafts.delete(answerId);
+    else drafts.set(answerId, value);
+    if (drafts.size) this.edits.set(key, drafts);
+    else this.edits.delete(key);
     this.notify();
   },
 
@@ -378,27 +388,36 @@ const store = {
     // this promise has been registered in inflight.
     const promise = Promise.resolve().then(async function () {
       let accepted = false;
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), 15000);
       try {
-        const res = await g.fetch(ROUTE + '?sessionId=' + encodeURIComponent(sessionId), { cache: 'no-store' });
+        const res = await g.fetch(ROUTE + '?sessionId=' + encodeURIComponent(sessionId), { cache: 'no-store', signal: controller.signal });
         if (!res.ok) throw new Error('HTTP ' + res.status);
         const data = await res.json();
         // The host asks for a row dump when someone is looking at the flow from
         // outside; the flag rides along with every state it hands out.
         const current = self.bySession.get(sessionId);
         if (current && current.revision === requestRevision) {
-          rowDumpWanted = data !== null && data !== undefined && data.debugRows === true;
-          self.set(sessionId, data);
-          accepted = true;
+          const publish = () => {
+            if (self.get(sessionId)?.revision !== requestRevision) return;
+            rowDumpWanted = data?.debugRows === true;
+            self.set(sessionId, data);
+            accepted = true;
+          };
+          if (current.deletingTurn) await showDeletion(sessionId, current.deletingTurn, current.state, data, publish);
+          else publish();
         }
       } catch (e) {
         const errStr = String((e && e.message) || e);
         const prev = self.bySession.get(sessionId);
         if (prev && prev.revision === requestRevision) {
           prev.error = errStr;
+          delete prev.deletingTurn;
           prev.loading = false;
           self.notify();
         }
       } finally {
+        clearTimeout(timeout);
         self.inflight.delete(sessionId);
         const current = self.bySession.get(sessionId);
         if (current) current.loading = false;
@@ -436,7 +455,7 @@ const store = {
     this.notify();
   },
 
-  invalidate(sessionId) {
+  invalidate(sessionId, deletingTurn) {
     if (!sessionId) {
       const stale = [];
       this.bySession.forEach((entry, key) => {
@@ -451,8 +470,11 @@ const store = {
       return;
     }
     const entry = this.bySession.get(sessionId);
-    if (entry) this.touch(entry, true);
-    this.load(sessionId);
+    if (entry) {
+      this.touch(entry, true);
+      entry.deletingTurn = deletingTurn;
+    }
+    return this.load(sessionId);
   },
 
   /**
@@ -1148,10 +1170,8 @@ async function hideMutate(operation) {
  * enough; if that contract ever changes the rules simply stop matching and the
  * original rows render again — no error, no breakage.
  *
- * Several components want to hide the same turn (the answer card for a
- * variant, the toolbar for a deleted answer, the tail row for a deleted turn),
- * so every caller registers under its own owner name and the sheet is rebuilt
- * from all marks: a whole-turn mark wins over an answer-only mark.
+ * The session owns whole-turn visibility, including rows outside the mounted
+ * viewport. Mounted cards own the rules for their replacement content.
  */
 /**
  * Every flow row an answer can own. A deleted answer hides all of them, because
@@ -1174,10 +1194,83 @@ const DELETED_ANSWER_KINDS = [
   'turn-trigger',
 ];
 
+const ANSWER_ROWS = ['[data-step-process]', ...DELETED_ANSWER_KINDS.map(kind => '[data-chat-flow-kind="' + kind + '"]')].join(',');
+
+// Keep the old rows in flow until their space closes. The accepted GET supplies
+// the actual departing turns, including the continuation of a deleted alternative.
+async function showDeletion(sessionId, target, before, after, publish) {
+  const animations = [];
+  let deadline;
+  try {
+    const win = realGlobal();
+    if (typeof document === 'undefined' || document.hidden || win?.matchMedia?.('(prefers-reduced-motion: reduce)').matches) return;
+    const departing = new Set(after?.hidden?.turns);
+    const answers = new Set(after?.hidden?.answers);
+    for (const turn of before?.hidden?.turns ?? []) departing.delete(turn);
+    for (const turn of before?.hidden?.answers ?? []) answers.delete(turn);
+    const nextChoice = after?.contextChoices?.[target]?.active;
+    const replaced = Boolean(nextChoice && nextChoice !== before?.contextChoices?.[target]?.active);
+    const rows = new Map();
+    for (const row of document.querySelectorAll('[data-chat-turn]')) {
+      const turn = Number(row.getAttribute('data-chat-turn'));
+      if (!row.animate || flowSessionId(row) !== sessionId) continue;
+      const collapse = departing.has(turn) || (answers.has(turn) && row.matches(ANSWER_ROWS));
+      if (collapse || (replaced && target === turn && row.matches(ANSWER_ROWS))) rows.set(row, collapse);
+    }
+    const measured = [];
+    for (const [row, collapse] of rows) {
+      let parent = row.parentElement;
+      while (parent && !rows.has(parent)) parent = parent.parentElement;
+      if (parent) continue;
+      const rect = row.getBoundingClientRect();
+      if (rect.height > 0 && rect.bottom > 0 && rect.top < win.innerHeight) measured.push({ row, collapse, height: rect.height });
+    }
+    for (const { row, collapse, height } of measured) {
+      const clip = { overflow: 'clip', boxSizing: 'border-box', minHeight: '0px' };
+      const frames = collapse ? [
+        { ...clip, height: height + 'px' },
+        { ...clip, opacity: 0, height: '0px', paddingBlock: '0px', marginBlock: '0px', borderBlockWidth: '0px' },
+      ] : [{}, { opacity: 0 }];
+      animations.push(row.animate(frames, { duration: 160, easing: 'cubic-bezier(.2,0,.2,1)', fill: 'both' }));
+    }
+    if (animations.length) await Promise.race([
+      Promise.allSettled(animations.map(animation => animation.finished)),
+      new Promise(resolve => { deadline = setTimeout(resolve, 250); }),
+    ]);
+  } catch {
+    // An unavailable animation or a disappearing pane still accepts the saved state.
+  } finally {
+    clearTimeout(deadline);
+    try { publish(); }
+    finally { for (const animation of animations) animation.cancel(); }
+  }
+}
+
 const nativeHideStyle = {
   node: null,
   key: '',
   marks: new Map(),
+  turnRules: new Map(),
+  disposed: false,
+
+  setHiddenRows(sessionId, hidden) {
+    const validTurn = turn => Number.isSafeInteger(turn) && turn > 0;
+    const rules = (hidden?.turns ?? []).filter(validTurn)
+      .map(turn => '[data-chat-turn="' + turn + '"]{display:none}');
+    for (const turn of (hidden?.answers ?? []).filter(validTurn)) {
+      rules.push('[data-chat-turn="' + turn + '"]:is(' + ANSWER_ROWS + '){display:none}');
+    }
+    const css = rules.length ? this.scope(sessionId) + rules.join('\n') + '}' : '';
+    if ((this.turnRules.get(sessionId) ?? '') === css) return;
+    if (css) this.turnRules.set(sessionId, css);
+    else this.turnRules.delete(sessionId);
+    this.key = null;
+    this.render();
+  },
+
+  scope(sessionId) {
+    return '@scope ([data-conversation-session=' + JSON.stringify(sessionId) + ']) to (:scope [data-conversation-session]) {';
+  },
 
   ensure() {
     if (this.node) return this.node;
@@ -1190,6 +1283,7 @@ const nativeHideStyle = {
   },
 
   render() {
+    if (this.disposed) return;
     const node = this.ensure();
     if (!node) return;
     // One turn can carry more than one mark — a replayed prompt and the answer
@@ -1208,20 +1302,11 @@ const nativeHideStyle = {
     ]));
     if (key === this.key) return;
     this.key = key;
-    const css = [];
+    const css = [...this.turnRules.values()];
     for (const [sessionId, turns] of groups) {
       // The lower bound excludes any embedded conversation within this pane.
-      css.push('@scope ([data-conversation-session=' + JSON.stringify(sessionId) + ']) to (:scope [data-conversation-session]) {');
+      css.push(this.scope(sessionId));
       for (const [turn, modes] of turns) {
-      if (modes.has('turn')) {
-        // Gone means gone: the whole turn leaves the flow, its own tail row
-        // included — deleting is a view-level removal with nothing left behind.
-        // The rail is handled by the navigation patch, not here: a mark carries
-        // only its position (`data-index`) in the ladder, so hiding by position
-        // would hit the wrong turn as soon as one is removed.
-        css.push('[data-chat-turn="' + turn + '"]{display:none}');
-        continue;
-      }
       if (modes.has('prompt')) {
         // A prompt the plugin replayed to get a real answer out of the agent: it
         // is in the log (the log cannot rewrite itself) but must not read as a
@@ -1487,8 +1572,21 @@ async function contextMutation(sessionId, turn, operation, extra) {
   const result = await mutate(Object.assign({ action: 'context-update', sessionId: sessionId,
     turn: turn, operation: operation }, extra || {}));
   if (result?.sessionId !== sessionId || result.inPlace !== true) throw new Error(t('contextMissing'));
-  store.invalidate(sessionId);
+  if (operation === 'delete-question' || operation === 'delete-answer') {
+    await store.invalidate(sessionId, turn);
+    if (store.get(sessionId)?.error) throw new Error(t('deleteRefreshFailed'));
+  } else store.invalidate(sessionId);
   return result;
+}
+
+const deletionRequests = new Map();
+function deleteMessage(sessionId, turn, operation, expectedId) {
+  const key = JSON.stringify([sessionId, turn, operation, expectedId]);
+  if (!deletionRequests.has(key)) {
+    const request = contextMutation(sessionId, turn, operation, { expectedId }).finally(() => deletionRequests.delete(key));
+    deletionRequests.set(key, request);
+  }
+  return deletionRequests.get(key);
 }
 
 /** The confirmation a file-changing turn needs before anything is written. */
@@ -2857,13 +2955,15 @@ function failureText(error) {
 /** Editor for one answer: the model's own text, or a variant being rewritten. */
 function AnswerEditBox(props) {
   const edit = props.edit;
-  const [text, setText] = React.useState(edit.initial || '');
+  const [text, setText] = React.useState(edit.draft ?? edit.initial ?? '');
   const [busy, setBusy] = React.useState(false);
   const [error, setError] = React.useState(null);
   const [toastNode, showToast] = useToast();
 
   function close() {
-    store.setEdit(props.sessionId, props.turn, null);
+    if (store.getEdit(props.sessionId, props.turn, edit.answerId) === edit) {
+      store.setEdit(props.sessionId, props.turn, null, edit.answerId);
+    }
   }
 
   async function save() {
@@ -2871,8 +2971,10 @@ function AnswerEditBox(props) {
     setBusy(true);
     setError(null);
     try {
-      await contextMutation(props.sessionId, props.turn, 'edit-answer', { text: text });
-      store.setEdit(props.sessionId, props.turn, null);
+      await contextMutation(props.sessionId, props.turn, 'edit-answer', {
+        text: text, expectedId: edit.answerId, editVersion: edit.editVersion,
+      });
+      close();
       showToast(t('answerEdited'));
     } catch (e) {
       setError(failureText(e));
@@ -2898,7 +3000,8 @@ function AnswerEditBox(props) {
       placeholder: t('answerEditHint'),
       value: text,
       spellCheck: false,
-      onChange: function (event) { setText(event.target.value); },
+      readOnly: busy,
+      onChange: function (event) { edit.draft = event.target.value; setText(edit.draft); },
       onKeyDown: function (event) {
         if (event.key === 'Escape') { event.preventDefault(); close(); return; }
         if (event.key === 'Enter' && (event.metaKey || event.ctrlKey)) {
@@ -2965,7 +3068,7 @@ function AnswerCard(props) {
     sessionId,
     turn,
     hidden.turn
-      ? 'turn'
+      ? null
       : run !== null && run.active !== turn
         // An alternative answer that is not the one on screen leaves the flow
         // entirely: it is the same question answered again, so its rows (body,
@@ -3079,7 +3182,7 @@ function AnswerCard(props) {
   // place over: the source sits where the rendered text was.
   return h('div', { className: 'mtt-answer' },
     edit !== null
-      ? h(AnswerEditBox, { sessionId: sessionId, turn: turn, edit: edit })
+      ? h(AnswerEditBox, { key: sessionId + '|' + edit.answerId, sessionId: sessionId, turn: turn, edit: edit })
       : h(React.Fragment, null,
         reasoning.length > 0 ? h(ThinkingBlock, { reasoning: reasoning, live: live !== null }) : null,
         live !== null && streamingText.length === 0
@@ -4345,7 +4448,7 @@ function UserRow(props) {
     setBusy(true);
     setError(null);
     try {
-      await contextMutation(sessionId, turn, 'delete-question');
+      await deleteMessage(sessionId, turn, 'delete-question');
       showToast(t('turnHidden'));
     } catch (e) {
       showToast(failureText(e), 'error');
@@ -4742,15 +4845,17 @@ function AssistantToolbar(props) {
   // pressing the pencil a second time closes that editor again.
   async function openAnswerEditor() {
     if (typeof turn !== 'number') return;
-    if (store.getEdit(sessionId, turn) !== null) {
-      store.setEdit(sessionId, turn, null);
+    const expectedId = selectedAnswerId(state, turn);
+    if (store.getEdit(sessionId, turn, expectedId) !== null) {
+      store.setEdit(sessionId, turn, null, expectedId);
       return;
     }
     setBusy(true);
     setError(null);
     try {
-      const source = await mutate({ action: 'answer-source', sessionId: sessionId, turn: turn });
-      store.setEdit(sessionId, turn, { initial: source.text || '' });
+      const source = await mutate({ action: 'answer-source', sessionId: sessionId, turn: turn, expectedId });
+      if (source.answerId !== expectedId || typeof source.editVersion !== 'string') throw new Error(t('contextMissing'));
+      store.setEdit(sessionId, turn, { initial: source.text, answerId: expectedId, editVersion: source.editVersion }, expectedId);
     } catch (e) {
       showToast(failureText(e), 'error');
     }
@@ -4867,7 +4972,7 @@ function AssistantToolbar(props) {
     setBusy(true);
     setError(null);
     try {
-      await contextMutation(sessionId, turn, 'delete-answer');
+      await deleteMessage(sessionId, turn, 'delete-answer', confirmAnswer);
       showToast(t('answerHidden'));
     } catch (error) { showToast(failureText(error), 'error'); }
     finally { setBusy(false); }
@@ -4952,7 +5057,7 @@ function AssistantToolbar(props) {
             act: 'delete-answer',
             onClick: function (event) {
               setPopUp(popupOpensUp(event));
-              setConfirmAnswer(!confirmAnswer);
+              setConfirmAnswer(confirmAnswer ? false : selectedAnswerId(state, turn));
             },
           }, h(TrashIcon))),
         h(Popover, { open: confirmAnswer, anchor: answerAnchor, up: popUp },
@@ -5445,9 +5550,10 @@ const I18N = {
     deleteCard: 'Delete this answer card',
     deleteCardConfirm: 'Delete this answer card? You can restore it from the Versions view.',
     deleteMessage: 'Delete this message',
-    deleteMessageConfirm: 'Delete this question and leave its answer and later turns in the previous version?',
+    deleteMessageConfirm: 'Delete this question and all its answers?',
     deleteAnswer: 'Delete this answer',
-    deleteAnswerConfirm: 'Delete this answer? Its continuation stays in the previous version.',
+    deleteAnswerConfirm: 'Delete this answer?',
+    deleteRefreshFailed: 'Deletion saved. Refresh the conversation to see the result.',
     deleteWhileWriting: 'Wait for the answer to finish, then delete it',
     turnHidden: 'Message deleted',
     answerHidden: 'Answer deleted',
@@ -5560,9 +5666,10 @@ const I18N = {
     deleteCard: '删除这张回答卡片',
     deleteCardConfirm: '删除这张回答卡片？可以在“版本”视图里恢复。',
     deleteMessage: '删除这条消息',
-    deleteMessageConfirm: '删除这条提问？它的回答和之后的消息会保留在原版本。',
+    deleteMessageConfirm: '删除这条提问和它的所有回答？',
     deleteAnswer: '删除这条回答',
-    deleteAnswerConfirm: '删除这条回答？它之后的消息会保留在原版本。',
+    deleteAnswerConfirm: '删除这条回答？',
+    deleteRefreshFailed: '删除已保存。请刷新会话查看结果。',
     deleteWhileWriting: '等这轮回答写完再删除',
     turnHidden: '已删除这条消息',
     answerHidden: '已删除这条回答',
@@ -5611,6 +5718,16 @@ return {
     navigation = { list: sessions.list, openVersion: function (id, options) { return openWorkspaceVersion(uiWorkspace, id, options); } };
 
     ctx.effect(function () { return styles.insert(CSS); });
+    ctx.effect(function () {
+      nativeHideStyle.disposed = false;
+      nativeHideStyle.render();
+      return function () {
+        nativeHideStyle.disposed = true;
+        nativeHideStyle.node?.remove();
+        nativeHideStyle.node = null;
+        nativeHideStyle.key = null;
+      };
+    });
 
     // The right-hand turn rail is a merge of two folds of the log, and neither
     // knows about a row the reader deleted or a question that was asked twice.
