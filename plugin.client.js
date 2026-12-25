@@ -99,6 +99,7 @@ function usePrefs() {
 /* ----------------------------------------------------------- toolbar store -- */
 
 const MAX_CACHED = 200;
+const PENDING_PROMPT_TTL = 15000;
 
 function selectedAnswerId(state, turn) {
   return state?.contextChoices?.[turn]?.active ?? 'turn-' + turn;
@@ -119,8 +120,8 @@ const store = {
   /** Drafts for each answer on a turn, including inactive legacy alternatives. */
   edits: new Map(),
   /**
-   * Turns a question is about to be replayed into: `sessionId` → Set of turn
-   * numbers. The host writes its own mark the moment it queues the followup, but
+   * Turns a question is about to be replayed into: `sessionId` → Set of retry
+   * registrations. The host writes its own mark the moment it queues the followup, but
    * this client only learns about that mark on the next fetch — until then the
    * replayed question would paint a second time and vanish a moment later. Marking
    * the turn here, before the request goes out, keeps the second copy off the
@@ -191,12 +192,10 @@ const store = {
         const entry = turns[i];
         if (entry && typeof entry.turn === 'number' && entry.turn > highest) highest = entry.turn;
       }
-      const settled = [];
-      guesses.forEach(function (guess) {
-        const landed = turns.some(function (entry) { return entry && entry.turn === guess; });
-        if (landed || guess <= highest) settled.push(guess);
-      });
-      for (let i = 0; i < settled.length; i++) guesses.delete(settled[i]);
+      const now = Date.now();
+      for (const guess of guesses) {
+        if (guess.turn <= highest || now >= guess.expiresAt) guesses.delete(guess);
+      }
       if (guesses.size === 0) this.pendingPrompts.delete(sessionId);
     }
     this._prune();
@@ -354,20 +353,35 @@ const store = {
   /** Note that a question is about to be replayed into this turn. */
   markPendingPrompt(sessionId, turn) {
     if (!sessionId || typeof turn !== 'number') return;
-    const turns = this.pendingPrompts.get(sessionId) || new Set();
-    turns.add(turn);
-    this.pendingPrompts.set(sessionId, turns);
+    const guesses = this.pendingPrompts.get(sessionId) || new Set();
+    const guess = { turn, expiresAt: Date.now() + PENDING_PROMPT_TTL };
+    guesses.add(guess);
+    this.pendingPrompts.set(sessionId, guesses);
     this.notify();
+    return guess;
   },
 
   isPendingPrompt(sessionId, turn) {
-    if (!sessionId || typeof turn !== 'number') return false;
-    const turns = this.pendingPrompts.get(sessionId);
-    return turns !== undefined && turns.has(turn);
+    const guesses = this.pendingPrompts.get(sessionId);
+    if (!guesses) return false;
+    const now = Date.now();
+    for (const guess of guesses) {
+      if (now >= guess.expiresAt) guesses.delete(guess);
+      else if (guess.turn === turn) return true;
+    }
+    if (guesses.size === 0) this.pendingPrompts.delete(sessionId);
+    return false;
   },
 
   clearPendingPrompts(sessionId) {
     if (this.pendingPrompts.delete(sessionId)) this.notify();
+  },
+
+  clearPendingPrompt(sessionId, guess) {
+    const guesses = this.pendingPrompts.get(sessionId);
+    if (!guesses?.delete(guess)) return;
+    if (guesses.size === 0) this.pendingPrompts.delete(sessionId);
+    this.notify();
   },
 
   async load(sessionId) {
@@ -1627,13 +1641,27 @@ async function rerunAfterRevert(options) {
 
 /** Rewind the selected history and answer through the original agent. */
 async function rerunTurnInPlace(options) {
-  const result = await contextMutation(options.sessionId, options.turn, 'retry', {
-    ...(options.model ? { model: { provider: options.model.provider, model: options.model.model } } : {}),
-    ...(typeof options.text === 'string' ? { text: options.text } : {}),
-    ...(Array.isArray(options.files) ? { files: options.files } : {}),
-    stopPrevious: options.stopPrevious === true,
-  });
-  return { kind: 'in-place', sessionId: result.sessionId };
+  const cached = store.get(options.sessionId);
+  const turns = cached?.state?.turns;
+  let highest = typeof options.turn === 'number' ? options.turn : 0;
+  if (Array.isArray(turns)) {
+    for (const entry of turns) {
+      if (entry && typeof entry.turn === 'number' && entry.turn > highest) highest = entry.turn;
+    }
+  }
+  const guess = store.markPendingPrompt(options.sessionId, highest + 1);
+  try {
+    const result = await contextMutation(options.sessionId, options.turn, 'retry', {
+      ...(options.model ? { model: { provider: options.model.provider, model: options.model.model } } : {}),
+      ...(typeof options.text === 'string' ? { text: options.text } : {}),
+      ...(Array.isArray(options.files) ? { files: options.files } : {}),
+      stopPrevious: options.stopPrevious === true,
+    });
+    return { kind: 'in-place', sessionId: result.sessionId };
+  } catch (error) {
+    store.clearPendingPrompt(options.sessionId, guess);
+    throw error;
+  }
 }
 
 // Navigation is only used for sessions already created by older toolbar versions.
