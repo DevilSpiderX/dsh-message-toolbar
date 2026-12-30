@@ -13,7 +13,7 @@
 
 ## Install
 
-Works with DSH Desktop and Web in the `^0.3.0-rc.1` range. This maintenance check targets `0.3.0-rc.3`. Check that `dsh --version` runs in your terminal first.
+Works with DSH Desktop and Web in the `^0.4.0-rc.2` range. This maintenance check targets `0.4.0-rc.2`. Check that `dsh --version` runs in your terminal first.
 
 **Windows Desktop (PowerShell)**
 

@@ -2,7 +2,7 @@
 
 ## 技术栈
 - Node.js 原生 ESM（`type: module`），宿主代码无第三方运行时依赖。
-- DSH/Cordis 插件；`engines.dsh` 与 `peerDependencies` 统一声明兼容 `^0.3.0-rc.1`，当前核查宿主为 `0.3.0-rc.3`。
+- DSH/Cordis 插件；`engines.dsh` 与 `peerDependencies` 统一声明兼容 `^0.4.0-rc.2`，当前核查宿主为 `0.4.0-rc.2`。
 - 浏览器客户端使用宿主提供的 React，由构建脚本包装为 `window.__ModuleLoader__` 模块。
 
 ## 目录职责
